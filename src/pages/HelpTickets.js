@@ -59,16 +59,24 @@ export default function HelpTickets() {
 
   const createTicket = async () => {
     if (!form.AssignedTo || !form.Issue) return alert("All fields required");
+    if (form.IssuePhoto) {
+      const f = form.IssuePhoto;
+      if (f.size > 5 * 1024 * 1024) return alert("Image too large (max 5MB). Please compress below 2MB and retry.");
+      if (!/^(image\/(jpeg|png|gif|webp|jpg)|application\/pdf)$/.test(f.type) && !/\.(jpe?g|png|gif|webp|pdf)$/i.test(f.name || "")) {
+        return alert("Only JPG, PNG, GIF, WEBP or PDF allowed. iPhone HEIC supported nahi hai - JPG/screenshot bhejo.");
+      }
+    }
     setCreating(true);
 
     try {
       const formData = new FormData();
       formData.append("AssignedTo", form.AssignedTo);
       formData.append("Issue", form.Issue);
-      if (form.IssuePhoto) formData.append("IssuePhoto", form.IssuePhoto);
+      if (form.IssuePhoto) formData.append("IssuePhoto", form.IssuePhoto, form.IssuePhoto.name);
 
       await axios.post("/helpTickets/create", formData, {
-        headers: { ...authHeader.headers, "Content-Type": "multipart/form-data" },
+        headers: { ...authHeader.headers },
+        timeout: 60000,
       });
 
       setForm({ AssignedTo: "", Issue: "", IssuePhoto: null });
@@ -76,7 +84,9 @@ export default function HelpTickets() {
 
       await loadTickets(); // loading will show **only in tickets list**
     } catch (err) {
-      alert(err.response?.data?.error || "Failed to create ticket");
+      console.error("Create help ticket failed:", err.response?.data || err.message);
+      const srv = err.response?.data;
+      alert(srv ? (srv.error + (srv.hint ? "\n" + srv.hint : "")) : "Failed to create ticket");
     }
 
     setCreating(false);

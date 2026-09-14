@@ -14,6 +14,24 @@ const STATUS_BADGE = {
 const isUrl = (s) => /^https?:\/\//i.test(s || "");
 const isYoutube = (u) => /(youtube\.com|youtu\.be)/i.test(u || "");
 const isGoogle = (u) => /(drive\.google\.com|docs\.google\.com)/i.test(u || "");
+// Rule (English UI): 3 self views + 2 with-doer views = 5 total, with 15-min gap between views.
+const REQUIRED_SELF_VIEWS = 3;
+const REQUIRED_WITHDOER_VIEWS = 2;
+const REQUIRED_VIEWS = 5;
+const VIEW_COOLDOWN_MS = 15 * 60 * 1000;
+const isCommonTpl = (t) => String(t?.Department || "").trim().toUpperCase() === "COMMON";
+// views slot: {self, withDoer, lastAt} (purana number format migrate: total>=5 → 3+2 complete)
+const slotOf = (views, kind, i) => {
+  const raw = views?.[kind]?.[String(i)];
+  if (raw && typeof raw === "object") return { self: parseInt(raw.self || "0", 10) || 0, withDoer: parseInt(raw.withDoer || "0", 10) || 0, lastAt: parseInt(raw.lastAt || "0", 10) || 0 };
+  const total = parseInt(raw || "0", 10) || 0;
+  return { self: Math.min(REQUIRED_SELF_VIEWS, total), withDoer: Math.min(REQUIRED_WITHDOER_VIEWS, Math.max(0, total - Math.min(REQUIRED_SELF_VIEWS, total))), lastAt: 0 };
+};
+const fmtLeft = (ms) => {
+  const s = Math.max(1, Math.ceil(ms / 1000));
+  const m = Math.floor(s / 60);
+  return m > 0 ? `${m}m ${s % 60}s` : `${s}s`;
+};
 
 const youtubeEmbed = (url) => {
   const m = url.match(/(?:v=|youtu\.be\/|\/embed\/)([a-zA-Z0-9_-]{6,})/);
@@ -32,11 +50,15 @@ const renderableVideoUrl = (video) => {
 
 export default function Training() {
   const [templates, setTemplates] = useState([]);
+  const templatesRef = React.useRef([]);
+  const tplOfRef = (id) => templatesRef.current.find((t) => t.TemplateId === id);
   const [records, setRecords] = useState([]);
+  const [summary, setSummary] = useState(null); // {common, dept, total}
   const [loading, setLoading] = useState(true);
   const [view, setView] = useState("list"); // "list" | "learn"
   const [selected, setSelected] = useState(null);
   const [record, setRecord] = useState(null);
+  const [views, setViews] = useState({ doc: {}, video: {} }); // 5-times protection counter
   const [currentIndex, setCurrentIndex] = useState(1);
   const [contentTab, setContentTab] = useState("document"); // document | video | qa
   const [questions, setQuestions] = useState([]);
@@ -44,10 +66,13 @@ export default function Training() {
   const [qaResult, setQaResult] = useState(null);
   const [busy, setBusy] = useState(false);
   const [userDepartment, setUserDepartment] = useState("");
+  const [viewMode, setViewMode] = useState("self"); // "self" | "withDoer" — kaun dekh raha hai
+  const [cooldownLeft, setCooldownLeft] = useState({ doc: 0, video: 0 }); // ms, live countdown
 
   // Tools
   const [tools, setTools] = useState({ documents: "", translite: "", summary: "" });
   const [savingTool, setSavingTool] = useState("");
+  const [doerStatusFilter, setDoerStatusFilter] = useState("all"); // all|Pending|In Progress|Completed
 
   // ================= LOADERS =================
   const load = useCallback(async () => {
@@ -60,20 +85,39 @@ export default function Training() {
       
       const [tRes, mRes] = await Promise.all([getApprovedTrainings(userDept), getMyTrainings()]);
       setTemplates(tRes.data.templates || []);
+      templatesRef.current = tRes.data.templates || [];
       setRecords(mRes.data.records || []);
+      setSummary(mRes.data.summary || null);
     } catch (err) { console.error(err); toast.error("Failed to load trainings"); }
     finally { setLoading(false); }
   }, []);
 
   useEffect(() => { load(); }, [load]);
 
+  // ================= DERIVED =================
+  // records = BACKEND ASSIGNED ROWS (har assigned template ki row: record na ho → Pending/Started=false).
+  // isliye yahi se total learning / pending / inProgress / completed sab nikalta hai.
   const myRecordFor = (templateId) => records.find((r) => r.TemplateId === templateId);
+  const assignedRows = records; // /my ab assigned rows deta hai
+  const S = summary || { common: {}, dept: {}, total: {} };
+  const cS = S.common || {}; const dS = S.dept || {}; const tS = S.total || {};
+  const rowsOf = (type) => assignedRows.filter((r) => type === "all" ? true : r.Type === type);
+  const listByStatus = (arr, st) =>
+    st === "all" ? arr : st === "Pending" ? arr.filter((r) => r.Status === "Pending")
+      : st === "In Progress" ? arr.filter((r) => r.Status === "In Progress")
+      : arr.filter((r) => r.Status === "Completed");
 
   const syncRecord = (newRec) => {
     setRecord(newRec);
-    const newRecords = records.map((r) => (r.TemplateId === newRec.TemplateId ? { ...r, ...newRec } : r));
-    if (!records.some((r) => r.TemplateId === newRec.TemplateId)) newRecords.push(newRec);
-    setRecords(newRecords);
+    // assigned row shape banaye rakho (Type/Started/TemplateDepartment/Progress na khoye)
+    setRecords((prev) => {
+      const idx = prev.findIndex((r) => r.TemplateId === newRec.TemplateId);
+      if (idx === -1) return [...prev, { ...newRec, Type: newRec.Type || "Dept", Started: true }];
+      const copy = [...prev];
+      copy[idx] = { ...copy[idx], ...newRec, Started: true, Progress: { ...(copy[idx].Progress || {}), ...(newRec.Progress || {}) } };
+      return copy;
+    });
+    if (newRec.Progress && newRec.Progress.views) setViews(newRec.Progress.views);
     setTools({
       documents: newRec.ToolsDocuments || "",
       translite: newRec.ToolsTranslite || "",
@@ -93,6 +137,9 @@ export default function Training() {
       };
       setSelected(templateWithIndices);
       syncRecord(res.data.record);
+      if (res.data.record.Progress && res.data.record.Progress.views)
+        setViews(res.data.record.Progress.views);
+      else setViews({ doc: {}, video: {} });
       setCurrentIndex(1);
       setContentTab(templateWithIndices.indices[0]?.Document ? "document" : "video");
       setAnswers({});
@@ -107,14 +154,22 @@ export default function Training() {
   };
 
   const handleContinue = async (template) => {
-    const rec = myRecordFor(template.TemplateId);
-    // Ensure template has indices, fallback to empty array
-    const templateWithIndices = { 
-      ...template, 
-      indices: template.indices || [] 
+    // PENDING row se continue dabaya to pehle /start karo (record banao)
+    let rec = myRecordFor(template.TemplateId);
+    if (!rec || !rec.Started) {
+      const full0 = tplOfRef(template.TemplateId) || template;
+      return handleStart(full0.TemplateId ? full0 : { ...template, TemplateName: template.TemplateName, Department: template.TemplateDepartment });
+    }
+    // assigned row me template ke indices nahi hote → approved list se lo
+    const full = tplOfRef(template.TemplateId) || template;
+    const templateWithIndices = {
+      ...full,
+      indices: full.indices || []
     };
     setSelected(templateWithIndices);
     syncRecord(rec);
+    if (rec && rec.Progress && rec.Progress.views) setViews(rec.Progress.views);
+    else setViews({ doc: {}, video: {} });
     setCurrentIndex(1);
     setContentTab("document");
     setQaResult(rec.Progress && rec.Progress.qa ? rec.Progress.qa : null);
@@ -126,25 +181,101 @@ export default function Training() {
     } catch (err) { console.error(err); }
   };
 
-  const goBackToList = () => { setView("list"); setSelected(null); setRecord(null); setQuestions([]); };
+  const goBackToList = async () => {
+    setView("list"); setSelected(null); setRecord(null); setQuestions([]);
+    await load(); // assigned rows + summary dono refresh (single source)
+  };
+
+  // Rule: 3 self + 2 with-doer views, har view ke baad 15-min gap (server-enforced).
+  // tickingRef = double-click race guard: ek request poori hone tak dusri nahi jayegi.
+  const tickingRef = React.useRef({});
+  const tickView = async (kind, index, mode) => {
+    const m = mode || viewMode;
+    if ((cooldownLeft[kind] || 0) > 0)
+      return toast.warn(`You just counted a view. Please read/watch carefully — the next view button will enable after ${fmtLeft(cooldownLeft[kind])} (15-minute gap).`);
+    const tKey = `${kind}-${index}`;
+    if (tickingRef.current[tKey])
+      return toast.warn("Please wait — your last view is being saved...");
+    tickingRef.current[tKey] = true;
+    setBusy(true);
+    try {
+      const res = await updateTrainingProgress({ templateId: selected.TemplateId, viewTick: { kind, index, mode: m } });
+      syncRecord(res.data.record);
+      setCooldownLeft((p) => ({ ...p, [kind]: VIEW_COOLDOWN_MS }));
+      toast.success(m === "self" ? "Self view counted ✅. Next view unlocks after 15 minutes — please read carefully till then." : "With-doer view counted ✅. Next view unlocks after 15 minutes.");
+    } catch (err) {
+      const v = err.response?.data?.views;
+      if (v) setViews(v);
+      const cd = err.response?.data?.cooldownMs;
+      if (err.response?.status === 429 && cd) {
+        setCooldownLeft((p) => ({ ...p, [kind]: cd }));
+        toast.warn(`You just counted a view. Please read/watch carefully — the next view button will enable after ${fmtLeft(cd)} (15-minute gap).`);
+      } else toast.error(err.response?.data?.error || "Update failed");
+    }
+    finally { tickingRef.current[tKey] = false; setBusy(false); }
+  };
+
+  // live countdown: har second cooldown ghatao; 0 par button auto-enable
+  React.useEffect(() => {
+    const t = setInterval(() => {
+      setCooldownLeft((p) => ({
+        doc: Math.max(0, (p.doc || 0) - 1000),
+        video: Math.max(0, (p.video || 0) - 1000),
+      }));
+    }, 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  // backend lastAt se cooldown restore (page reload / record change par)
+  React.useEffect(() => {
+    const now = Date.now();
+    const next = { doc: 0, video: 0 };
+    for (const k of ["doc", "video"]) {
+      const s = slotOf(views, k, currentIndex);
+      if (s.lastAt) next[k] = Math.max(0, s.lastAt + VIEW_COOLDOWN_MS - now);
+    }
+    setCooldownLeft(next);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [views, currentIndex, selected && selected.TemplateId]);
+
+  const docSlot = (i) => slotOf(views, "doc", i);
+  const videoSlot = (i) => slotOf(views, "video", i);
+  const docViewsTotal = (i) => docSlot(i).self + docSlot(i).withDoer;
+  const videoViewsTotal = (i) => videoSlot(i).self + videoSlot(i).withDoer;
+  const docReady = (i) => docSlot(i).self >= REQUIRED_SELF_VIEWS && docSlot(i).withDoer >= REQUIRED_WITHDOER_VIEWS;
+  const videoReady = (i) => videoSlot(i).self >= REQUIRED_SELF_VIEWS && videoSlot(i).withDoer >= REQUIRED_WITHDOER_VIEWS;
 
   const markDoc = async () => {
+    const s = docSlot(currentIndex);
+    if (!docReady(currentIndex))
+      return toast.warn(`Document needs 3 self reads + 2 with-doer reads (self ${s.self}/3, with doer ${s.withDoer}/2). Then "Mark as Read" will work.`);
     setBusy(true);
     try {
       const res = await updateTrainingProgress({ templateId: selected.TemplateId, docIndex: currentIndex });
       syncRecord(res.data.record);
       toast.success("Document marked as read ✅");
-    } catch (err) { toast.error(err.response?.data?.error || "Update failed"); }
+    } catch (err) {
+      const v = err.response?.data?.views;
+      if (v) setViews(v);
+      toast.error(err.response?.data?.error || "Update failed");
+    }
     finally { setBusy(false); }
   };
 
   const markVideo = async () => {
+    const s = videoSlot(currentIndex);
+    if (!videoReady(currentIndex))
+      return toast.warn(`Video needs 3 self views + 2 with-doer views (self ${s.self}/3, with doer ${s.withDoer}/2). Then "Mark as Watched" will work.`);
     setBusy(true);
     try {
       const res = await updateTrainingProgress({ templateId: selected.TemplateId, videoIndex: currentIndex });
       syncRecord(res.data.record);
       toast.success("Video marked as watched ✅");
-    } catch (err) { toast.error(err.response?.data?.error || "Update failed"); }
+    } catch (err) {
+      const v = err.response?.data?.views;
+      if (v) setViews(v);
+      toast.error(err.response?.data?.error || "Update failed");
+    }
     finally { setBusy(false); }
   };
 
@@ -190,83 +321,74 @@ export default function Training() {
   const allDone = allContentDone && qaDone;
 
   // ============================================================
-  // RENDER - LIST VIEW
+  // RENDER - LIST VIEW (assigned rows = source of truth)
   // ============================================================
-  // Separate templates into Common and Department categories
-  const allCommonTemplates = templates.filter(t => t.Department === "Common");
-  const allDeptTemplates = templates.filter(t => t.Department !== "Common");
+  // Separate assigned rows into Common and Department
+  const allCommonRows = rowsOf("Common");
+  const allDeptRows = rowsOf("Dept");
 
-  // Logic: 
+  // Logic:
   // - Common trainings HAMESHA dikhein (agar available hain)
   // - Department trainings SIRF tab dikhein jab Common COMPLETED ho ya Department STARTED ho
-  const commonRecords = allCommonTemplates.map(t => myRecordFor(t.TemplateId)).filter(Boolean);
-  const deptRecords = allDeptTemplates.map(t => myRecordFor(t.TemplateId)).filter(Boolean);
+  const commonRecords = allCommonRows;
+  const deptRecords = allDeptRows.filter((r) => r.Started);
 
-  const allCommonCompleted = allCommonTemplates.length > 0 && 
-    allCommonTemplates.every(t => {
-      const rec = myRecordFor(t.TemplateId);
-      return rec && rec.Status === "Completed";
-    });
-  
-  const anyDeptStarted = deptRecords.some(r => r && r.Status !== "Pending");
-  const anyDeptCompleted = deptRecords.some(r => r && r.Status === "Completed");
+  const allCommonCompleted = allCommonRows.length > 0 &&
+    allCommonRows.every((r) => r.Status === "Completed");
+
+  const anyDeptStarted = allDeptRows.some((r) => r.Started && r.Status !== "Pending");
+  const anyDeptCompleted = allDeptRows.some((r) => r.Status === "Completed");
 
   // Show department section only if Common is completed OR department is started
-  const showDeptSection = allCommonTemplates.length === 0 || allCommonCompleted || anyDeptStarted;
+  const showDeptSection = allCommonRows.length === 0 || allCommonCompleted || anyDeptStarted;
 
-  // Completed Common templates (for completed section)
-  const completedCommon = allCommonTemplates.filter(t => {
-    const rec = myRecordFor(t.TemplateId);
-    return rec && rec.Status === "Completed";
-  });
+  // Completed Common rows (for completed section)
+  const completedCommon = allCommonRows.filter((r) => r.Status === "Completed");
 
-  // In Progress/Available Common templates
-  const activeCommon = allCommonTemplates.filter(t => {
-    const rec = myRecordFor(t.TemplateId);
-    return !rec || rec.Status !== "Completed";
-  });
+  // In Progress/Available Common rows
+  const activeCommon = allCommonRows.filter((r) => r.Status !== "Completed");
 
-  const renderTemplateCard = (t) => {
-    const rec = myRecordFor(t.TemplateId);
+  const tplOf = (templateId) => templates.find((t) => t.TemplateId === templateId);
+
+  // Assigned-row based card: har row = 1 learning (pending ho ya completed)
+  const renderRowCard = (r) => {
+    const t = tplOfRef(r.TemplateId) || tplOf(r.TemplateId) || {};
     return (
-      <div key={t.TemplateId} className="bg-white rounded-xl shadow border border-gray-200 overflow-hidden flex flex-col">
+      <div key={`${r.Type}-${r.TemplateId}`} className="bg-white rounded-xl shadow border border-gray-200 overflow-hidden flex flex-col">
         <div className="px-4 py-3 bg-gray-50">
           <div className="flex items-center justify-between">
-            <h3 className="font-black text-gray-800">{t.TemplateName || t.TemplateId}</h3>
-            {rec ? (
-              <span className={`text-[10px] px-2 py-0.5 rounded-full ${STATUS_BADGE[rec.Status] || STATUS_BADGE.Pending}`}>{rec.Status}</span>
-            ) : (
-              <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">Pending</span>
-            )}
+            <h3 className="font-black text-gray-800">{r.TemplateName || r.TemplateId}</h3>
+            <span className={`text-[10px] px-2 py-0.5 rounded-full ${STATUS_BADGE[r.Status] || STATUS_BADGE.Pending}`}>{r.Status}</span>
           </div>
           <p className="text-xs text-gray-500 mt-1">
-            🏢 {t.Department} &nbsp;•&nbsp; 🆔 {t.TemplateId}
+            🏢 {r.TemplateDepartment || t.Department || "-"} &nbsp;•&nbsp; 🆔 {r.TemplateId}
+            {!r.Started ? " • ⏳ Not started" : ""}
           </p>
         </div>
         <div className="px-4 py-3 text-sm text-gray-600 space-y-1">
-          <p>📑 Indices: <b>{t.indices.length}</b></p>
+          <p>📑 Indices: <b>{t.indices ? t.indices.length : "-"}</b></p>
           <p>❓ Questions: <b>{t.QuestionCount || 0}</b></p>
-          {rec ? (
-            <p>🎯 Score: <span className="font-black text-blue-700">{rec.TotalScore}/300</span>
-              <span className="text-xs text-gray-400"> ({Math.min(100, Math.round(rec.TotalScore / 3))}%)</span></p>
+          {r.Started ? (
+            <p>🎯 Score: <span className="font-black text-blue-700">{r.TotalScore}/300</span>
+              <span className="text-xs text-gray-400"> ({Math.min(100, Math.round(r.TotalScore / 3))}%)</span></p>
           ) : (
-            <p>🎯 Max Score: <b>{t.TemplateScore || 100}</b></p>
+            <p>🎯 Max Score: <b>300</b> <span className="text-xs text-gray-400">(Doc 100 + Video 100 + Q/A 100)</span></p>
           )}
         </div>
         <div className="px-4 py-2">
-          {rec && rec.Status === "In Progress" && (
-            <div className="h-1 bg-blue-600 rounded-full mb-2" style={{ width: `${Math.min(100, Math.round(rec.TotalScore / 3))}%` }} />
+          {r.Status === "In Progress" && (
+            <div className="h-1 bg-blue-600 rounded-full mb-2" style={{ width: `${Math.min(100, Math.round(r.TotalScore / 3))}%` }} />
           )}
         </div>
         <div className="px-4 py-2.5 border-t border-gray-200">
-          {!rec ? (
-            <button onClick={() => handleStart(t)} disabled={busy}
+          {!r.Started ? (
+            <button onClick={() => handleStart(t.TemplateId ? t : { TemplateId: r.TemplateId, TemplateName: r.TemplateName, Department: r.TemplateDepartment, indices: [], QuestionCount: 0 })} disabled={busy}
               className="w-full bg-blue-600 text-white rounded-lg py-2 text-sm font-bold hover:bg-blue-700">🚀 Start Training</button>
-          ) : rec.Status === "Completed" ? (
-            <button onClick={() => handleContinue(t)}
+          ) : r.Status === "Completed" ? (
+            <button onClick={() => handleContinue({ TemplateId: r.TemplateId })}
               className="w-full bg-emerald-600 text-white rounded-lg py-2 text-sm font-bold hover:bg-emerald-700">✅ Completed - View</button>
           ) : (
-            <button onClick={() => handleContinue(t)} disabled={busy}
+            <button onClick={() => handleContinue({ TemplateId: r.TemplateId })} disabled={busy}
               className="w-full bg-indigo-600 text-white rounded-lg py-2 text-sm font-bold hover:bg-indigo-700">▶ Continue Training</button>
           )}
         </div>
@@ -274,65 +396,116 @@ export default function Training() {
     );
   };
 
+  const renderTemplateCard = (t) => renderRowCard({
+    TemplateId: t.TemplateId, TemplateName: t.TemplateName,
+    TemplateDepartment: t.Department, Type: isCommonTpl(t) ? "Common" : "Dept",
+    TotalScore: myRecordFor(t.TemplateId)?.TotalScore || 0,
+    Status: myRecordFor(t.TemplateId)?.Status || "Pending",
+    Started: !!myRecordFor(t.TemplateId),
+  });
+
   // ============================================================
   // RENDER - LIST VIEW (Common First, Then Department)
   // ============================================================
   const renderList = () => {
-    const showDeptSection = allCommonTemplates.length === 0 || allCommonCompleted || anyDeptStarted;
-    
     return (
       <div className="space-y-4">
         {/* Banner */}
         <div className="bg-gradient-to-r from-blue-600 to-indigo-700 text-white rounded-xl shadow p-5">
           <h2 className="text-lg font-black">🎓 Training Module</h2>
-          <p className="text-sm mt-1 text-blue-100">Select a template and click <b>Start Training</b>. Complete indices one by one.</p>
+          <p className="text-sm mt-1 text-blue-100">Select a template and click <b>Start Training</b>. Rule: read/watch each document &amp; video <b>3 times by yourself + 2 times with your doer</b>, with a <b>15-minute gap</b> between views — step by step.</p>
         </div>
+
+        {/* ===== SUMMARY ===== */}
+        {(() => {
+          const pct = tS.totalMax ? Math.min(100, Math.round((tS.totalEarned / tS.totalMax) * 100)) : 0;
+          const cards = [
+            { k: "all", label: "All", count: tS.assigned || 0 },
+            { k: "Pending", label: "Pending", count: tS.pending || 0 },
+            { k: "In Progress", label: "In Progress", count: tS.inProgress || 0 },
+            { k: "Completed", label: "Completed", count: tS.completed || 0 },
+          ];
+          return (
+          <>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="bg-gradient-to-br from-blue-500 to-blue-700 text-white rounded-xl p-4 shadow">
+                <p className="text-xs uppercase opacity-80 font-bold">📚 Total Learning</p>
+                <p className="text-3xl font-black">{tS.assigned || 0}</p>
+                <p className="text-xs opacity-90 mt-1">✅ {tS.completed || 0} • 🔄 {tS.inProgress || 0} • ⏳ {tS.pending || 0}</p>
+                <p className="text-xs font-black mt-1">🎯 Earned: {tS.totalEarned || 0}/{tS.totalMax || 0} ({pct}%)</p>
+                <div className="h-2 bg-blue-300 rounded mt-2"><div className="h-2 bg-white rounded" style={{ width: `${pct}%` }} /></div>
+              </div>
+              <div className="bg-gradient-to-br from-emerald-500 to-emerald-700 text-white rounded-xl p-4 shadow">
+                <p className="text-xs uppercase opacity-80 font-bold">📒 Common Learning</p>
+                <p className="text-3xl font-black">{cS.assigned || 0}</p>
+                <p className="text-xs opacity-90 mt-1">✅ {cS.completed || 0} • 🔄 {cS.inProgress || 0} • ⏳ {cS.pending || 0}</p>
+                <p className="text-xs font-black mt-1">🎯 Earned: {cS.totalEarned || 0}/{cS.totalMax || 0}</p>
+              </div>
+              <div className="bg-gradient-to-br from-purple-500 to-purple-700 text-white rounded-xl p-4 shadow">
+                <p className="text-xs uppercase opacity-80 font-bold">🏢 Dept Learning</p>
+                <p className="text-3xl font-black">{dS.assigned || 0}</p>
+                <p className="text-xs opacity-90 mt-1">✅ {dS.completed || 0} • 🔄 {dS.inProgress || 0} • ⏳ {dS.pending || 0}</p>
+                <p className="text-xs font-black mt-1">🎯 Earned: {dS.totalEarned || 0}/{dS.totalMax || 0}</p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 bg-white rounded-xl shadow p-3">
+              <span className="text-xs font-bold text-gray-600">🔎 Status filter:</span>
+              {cards.map((c) => (
+                <button key={c.k} onClick={() => setDoerStatusFilter(c.k)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold ${doerStatusFilter === c.k ? "bg-blue-600 text-white" : "bg-gray-200 text-gray-700 hover:bg-gray-300"}`}>
+                  {c.label} ({c.count})
+                </button>
+              ))}
+            </div>
+          </>
+          );
+        })()}
 
         {/* Department Info */}
         {userDepartment && (
           <div className="bg-purple-600 text-white rounded-xl shadow p-3">
             <p className="text-sm font-bold">👤 Department: <span className="font-black">{userDepartment}</span></p>
-            {allCommonTemplates.length > 0 && !allCommonCompleted && (
+            {allCommonRows.length > 0 && !allCommonCompleted && (
               <p className="text-xs text-purple-200 mt-1">🌐 Complete Common Trainings first to unlock Department trainings</p>
             )}
-            {allCommonTemplates.length > 0 && allCommonCompleted && (
+            {allCommonRows.length > 0 && allCommonCompleted && (
               <p className="text-xs text-green-200 mt-1">✅ Common completed! Now you can do Department trainings.</p>
             )}
           </div>
         )}
 
-        {loading ? <p className="text-center py-10">⏳ Loading...</p> : templates.length === 0 ? (
+        {loading ? <p className="text-center py-10">⏳ Loading...</p> : tS.assigned === 0 ? (
           <div className="text-center py-10 text-gray-500">📭 No approved trainings available yet!</div>
         ) : (
           <>
             {/* Common Section */}
-            {allCommonTemplates.length > 0 && (
+            {allCommonRows.length > 0 && (
               <div>
                 <div className="flex items-center gap-3 mb-3">
                   <span className="text-2xl">🌐</span>
                   <h3 className="text-lg font-black">Common Trainings</h3>
-                  <span className="bg-purple-100 text-purple-800 text-xs font-bold px-2 py-1 rounded-full">{allCommonTemplates.length}</span>
+                  <span className="bg-purple-100 text-purple-800 text-xs font-bold px-2 py-1 rounded-full">{allCommonRows.length}</span>
                   {allCommonCompleted && <span className="bg-emerald-100 text-emerald-800 text-xs font-bold px-2 py-1 rounded-full">✅ Done</span>}
                 </div>
-                
+
                 <div className="bg-purple-50 border border-purple-200 rounded-lg p-3 mb-3">
-                  <p className="text-xs text-purple-700">{completedCommon.length}/{allCommonTemplates.length} completed{!allCommonCompleted && ` — ${allCommonTemplates.length - completedCommon.length} remaining`}</p>
+                  <p className="text-xs text-purple-700">{completedCommon.length}/{allCommonRows.length} completed{!allCommonCompleted && ` — ${allCommonRows.length - completedCommon.length} remaining`}</p>
                 </div>
 
-                {activeCommon.length > 0 && (
+                {listByStatus(activeCommon, doerStatusFilter).length > 0 && (
                   <div className="mb-4">
                     <p className="text-xs font-bold text-gray-500 mb-2">📝 Active:</p>
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                      {activeCommon.map(renderTemplateCard)}
+                      {listByStatus(activeCommon, doerStatusFilter).map((r) => renderRowCard(r))}
                     </div>
                   </div>
                 )}
 
-                {completedCommon.length > 0 && (
+                {(doerStatusFilter === "all" || doerStatusFilter === "Completed") && completedCommon.length > 0 && (
                   <div>
                     <p className="text-xs font-bold text-gray-500 mb-2">✅ Completed:</p>
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                      {completedCommon.map(renderTemplateCard)}
+                      {completedCommon.map((r) => renderRowCard(r))}
                     </div>
                   </div>
                 )}
@@ -340,25 +513,25 @@ export default function Training() {
             )}
 
             {/* Department Section - Only if allowed */}
-            {allDeptTemplates.length > 0 && showDeptSection && (
+            {allDeptRows.length > 0 && showDeptSection && (
               <div>
                 <div className="flex items-center gap-3 mb-3">
                   <span className="text-2xl">🏢</span>
                   <h3 className="text-lg font-black">{userDepartment || "Department"} Trainings</h3>
-                  <span className="bg-blue-100 text-blue-800 text-xs font-bold px-2 py-1 rounded-full">{allDeptTemplates.length}</span>
+                  <span className="bg-blue-100 text-blue-800 text-xs font-bold px-2 py-1 rounded-full">{allDeptRows.length}</span>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                  {allDeptTemplates.map(renderTemplateCard)}
+                  {listByStatus(allDeptRows, doerStatusFilter).map((r) => renderRowCard(r))}
                 </div>
               </div>
             )}
 
             {/* Department Locked */}
-            {allDeptTemplates.length > 0 && !showDeptSection && (
+            {allDeptRows.length > 0 && !showDeptSection && (
               <div className="text-center py-8 bg-gray-100 border-2 border-dashed border-gray-300 rounded-xl">
                 <p className="text-4xl mb-2">🔒</p>
                 <p className="font-black text-gray-600">Department Trainings Locked</p>
-                <p className="text-sm text-gray-500 mt-1">Complete {allCommonTemplates.length} Common Training(s) first</p>
+                <p className="text-sm text-gray-500 mt-1">Complete {allCommonRows.length} Common Training(s) first</p>
               </div>
             )}
           </>
@@ -385,10 +558,45 @@ export default function Training() {
   };
 
   const renderDocVideo = () => {
+    const docDone = docsDone.includes(String(currentIndex));
+    const vidDone = vidsDone.includes(String(currentIndex));
+    const dS = docSlot(currentIndex);
+    const vS = videoSlot(currentIndex);
+    const docTotal = dS.self + dS.withDoer;
+    const vidTotal = vS.self + vS.withDoer;
+    const docCool = cooldownLeft.doc || 0;
+    const vidCool = cooldownLeft.video || 0;
+    const viewModeTabs = (kind) => (
+      <div className="flex gap-1 bg-gray-100 rounded-lg p-1 w-fit">
+        <button onClick={() => setViewMode("self")}
+          className={`px-3 py-1 rounded-md text-[11px] font-black ${viewMode === "self" ? "bg-white shadow text-blue-700" : "text-gray-500"}`}>
+          🙋 Self
+        </button>
+        <button onClick={() => setViewMode("withDoer")}
+          className={`px-3 py-1 rounded-md text-[11px] font-black ${viewMode === "withDoer" ? "bg-white shadow text-purple-700" : "text-gray-500"}`}>
+          👥 With Doer
+        </button>
+      </div>
+    );
     if (contentTab === "document") {
+      const selfFull = dS.self >= REQUIRED_SELF_VIEWS;
+      const doerFull = dS.withDoer >= REQUIRED_WITHDOER_VIEWS;
       return (
         <div className="bg-white rounded-xl border border-gray-200 p-4">
           <h5 className="text-sm font-black text-gray-700 mb-2">📄 Document - {curIndex.IndexName}</h5>
+          <div className="text-[11px] font-bold text-blue-800 bg-blue-50 border border-blue-200 rounded-lg px-2 py-1.5 mb-2">
+            📌 Rule: Read this document <b>3 times by yourself</b> + <b>2 times with your doer</b> (total 5 views).
+            After each view, the next view unlocks after <b>15 minutes</b> — please read it carefully till then.
+          </div>
+          <p className="text-[11px] font-bold text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1 mb-2">
+            👁️ Views: self {dS.self}/{REQUIRED_SELF_VIEWS} • with doer {dS.withDoer}/{REQUIRED_WITHDOER_VIEWS} • total {docTotal}/{REQUIRED_VIEWS}
+            {docReady(currentIndex) ? " ✅ (now press Mark as Read)" : ""}
+          </p>
+          {docCool > 0 && !docDone && (
+            <p className="text-[11px] font-bold text-red-700 bg-red-50 border border-red-200 rounded-lg px-2 py-1 mb-2">
+              ⏳ Next view unlocks in {fmtLeft(docCool)} — please read the document carefully till then. The button will enable automatically.
+            </p>
+          )}
           {curIndex.Document ? (
             isUrl(curIndex.Document) ? (
               <iframe src={curIndex.Document} title="Document" className="w-full h-80 border rounded-lg" />
@@ -401,14 +609,22 @@ export default function Training() {
           ) : (
             <p className="text-sm text-gray-400">Koi document upload nahi hai.</p>
           )}
-          <div className="flex gap-2 mt-3">
+          <div className="flex gap-2 mt-3 flex-wrap items-center">
+            {viewModeTabs("doc")}
+            {docTotal < REQUIRED_VIEWS && !docDone ? (
+              <button onClick={() => tickView("doc", currentIndex)} disabled={docCool > 0 || (viewMode === "self" ? selfFull : doerFull)}
+                title={docCool > 0 ? `You just counted a view — next view after ${fmtLeft(docCool)} (15-min gap). Please read carefully till then.` : viewMode === "self" ? (selfFull ? "Self views complete — switch to With Doer" : "Count one self read") : (doerFull ? "With-doer views complete — switch to Self" : "Count one with-doer read")}
+                className="px-4 py-2 rounded-lg text-sm font-bold bg-amber-500 text-white hover:bg-amber-600 disabled:bg-amber-300 disabled:cursor-not-allowed">
+                {docCool > 0 ? `⏳ You read it once — next after ${fmtLeft(docCool)} (read carefully)` : viewMode === "self" ? `🙋 I read it — Self (${dS.self}/${REQUIRED_SELF_VIEWS})` : `👥 Read with Doer (${dS.withDoer}/${REQUIRED_WITHDOER_VIEWS})`}
+              </button>
+            ) : null}
             {curIndex.Document && isUrl(curIndex.Document) && (
               <a href={curIndex.Document} target="_blank" rel="noreferrer"
                 className="px-3 py-2 bg-gray-700 text-white rounded-lg text-xs font-bold">↗ Open in new tab</a>
             )}
-            <button onClick={markDoc} disabled={busy || docsDone.includes(String(currentIndex))}
-              className={`px-4 py-2 rounded-lg text-sm font-bold ${docsDone.includes(String(currentIndex)) ? "bg-emerald-100 text-emerald-700" : "bg-emerald-600 text-white hover:bg-emerald-700 disabled:bg-emerald-300"}`}>
-              {docsDone.includes(String(currentIndex)) ? "✅ Document Read" : "✅ Mark as Read"}
+            <button onClick={markDoc} disabled={busy || docDone || !docReady(currentIndex)}
+              className={`px-4 py-2 rounded-lg text-sm font-bold ${docDone ? "bg-emerald-100 text-emerald-700" : "bg-emerald-600 text-white hover:bg-emerald-700 disabled:bg-emerald-300"}`}>
+              {docDone ? "✅ Document Read" : `✅ Mark as Read${!docReady(currentIndex) ? ` (locked self ${dS.self}/3 • doer ${dS.withDoer}/2)` : ""}`}
             </button>
           </div>
         </div>
@@ -417,6 +633,24 @@ export default function Training() {
     return (
       <div className="bg-white rounded-xl border border-gray-200 p-4">
         <h5 className="text-sm font-black text-gray-700 mb-2">🎬 Video - {curIndex.IndexName}</h5>
+        {!docDone && (
+          <p className="text-[11px] font-bold text-red-700 bg-red-50 border border-red-200 rounded-lg px-2 py-1 mb-2">
+            🔒 Pehle isi Index ka Document complete karein, phir Video khulega.
+          </p>
+        )}
+        <div className="text-[11px] font-bold text-blue-800 bg-blue-50 border border-blue-200 rounded-lg px-2 py-1.5 mb-2">
+          📌 Rule: Watch this video <b>3 times by yourself</b> + <b>2 times with your doer</b> (total 5 views).
+          After each view, the next view unlocks after <b>15 minutes</b> — please watch it carefully till then.
+        </div>
+        <p className="text-[11px] font-bold text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1 mb-2">
+          👁️ Views: self {vS.self}/{REQUIRED_SELF_VIEWS} • with doer {vS.withDoer}/{REQUIRED_WITHDOER_VIEWS} • total {vidTotal}/{REQUIRED_VIEWS}
+          {videoReady(currentIndex) ? " ✅ (now press Mark as Watched)" : ""}
+        </p>
+        {vidCool > 0 && !vidDone && docDone && (
+          <p className="text-[11px] font-bold text-red-700 bg-red-50 border border-red-200 rounded-lg px-2 py-1 mb-2">
+            ⏳ Next view unlocks in {fmtLeft(vidCool)} — please watch the video carefully till then. The button will enable automatically.
+          </p>
+        )}
         {curIndex.Video ? (
           isUrl(curIndex.Video) ? (
             <iframe src={renderableVideoUrl(curIndex.Video)} title="Video" className="w-full h-80 border rounded-lg" allowFullScreen />
@@ -429,14 +663,22 @@ export default function Training() {
         ) : (
           <p className="text-sm text-gray-400">Koi video upload nahi hai.</p>
         )}
-        <div className="flex gap-2 mt-3">
-          {curIndex.Video && isUrl(curIndex.Video) && (
+        <div className="flex gap-2 mt-3 flex-wrap items-center">
+          {viewModeTabs("video")}
+          {vidTotal < REQUIRED_VIEWS && docDone && !vidDone ? (
+            <button onClick={() => tickView("video", currentIndex)} disabled={vidCool > 0 || (viewMode === "self" ? vS.self >= REQUIRED_SELF_VIEWS : vS.withDoer >= REQUIRED_WITHDOER_VIEWS)}
+              title={vidCool > 0 ? `You just counted a view — next view after ${fmtLeft(vidCool)} (15-min gap). Please watch carefully till then.` : "Count one view"}
+              className="px-4 py-2 rounded-lg text-sm font-bold bg-amber-500 text-white hover:bg-amber-600 disabled:bg-amber-300 disabled:cursor-not-allowed">
+              {vidCool > 0 ? `⏳ You watched it once — next after ${fmtLeft(vidCool)} (watch carefully)` : viewMode === "self" ? `🙋 I watched it — Self (${vS.self}/${REQUIRED_SELF_VIEWS})` : `👥 Watched with Doer (${vS.withDoer}/${REQUIRED_WITHDOER_VIEWS})`}
+            </button>
+          ) : null}
+          {curIndex.Video && isUrl(curIndex.Video) && docDone && (
             <a href={curIndex.Video} target="_blank" rel="noreferrer"
               className="px-3 py-2 bg-gray-700 text-white rounded-lg text-xs font-bold">↗ Open in new tab</a>
           )}
-          <button onClick={markVideo} disabled={busy || vidsDone.includes(String(currentIndex))}
-            className={`px-4 py-2 rounded-lg text-sm font-bold ${vidsDone.includes(String(currentIndex)) ? "bg-emerald-100 text-emerald-700" : "bg-emerald-600 text-white hover:bg-emerald-700 disabled:bg-emerald-300"}`}>
-            {vidsDone.includes(String(currentIndex)) ? "✅ Video Watched" : "✅ Mark as Watched"}
+          <button onClick={markVideo} disabled={busy || vidDone || !docDone || !videoReady(currentIndex)}
+            className={`px-4 py-2 rounded-lg text-sm font-bold ${vidDone ? "bg-emerald-100 text-emerald-700" : "bg-emerald-600 text-white hover:bg-emerald-700 disabled:bg-emerald-300"}`}>
+            {vidDone ? "✅ Video Watched" : `✅ Mark as Watched${!videoReady(currentIndex) ? ` (locked self ${vS.self}/3 • doer ${vS.withDoer}/2)` : ""}`}
           </button>
         </div>
       </div>
@@ -628,12 +870,22 @@ export default function Training() {
               {vidsDone.includes(String(currentIndex)) ? <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700">🎬 Done</span> : null}
             </div>
             <div className="flex gap-1 mt-2">
-              {["document", "video", "qa"].map((t) => (
-                <button key={t} onClick={() => setContentTab(t)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold ${contentTab === t ? "bg-blue-600 text-white" : "bg-gray-200 text-gray-700 hover:bg-gray-300"}`}>
-                  {t === "document" ? "📄 Document" : t === "video" ? "🎬 Video" : "❓ Q/A"}
-                </button>
-              ))}
+              {["document", "video", "qa"].map((t) => {
+                const videoLocked = t === "video" && !docsDone.includes(String(currentIndex));
+                const qaLocked = t === "qa" && !allContentDone;
+                const isLocked = videoLocked || qaLocked;
+                return (
+                  <button key={t}
+                    onClick={() => {
+                      if (videoLocked) return toast.warn(`Pehle Index ${currentIndex} ka Document complete karein (5 views + Mark as Read), phir Video`);
+                      if (qaLocked) return toast.warn("Pehle saare Indices ke Document + Video complete karein, tab Q/A Test khulega");
+                      setContentTab(t);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold ${contentTab === t ? "bg-blue-600 text-white" : isLocked ? "bg-gray-100 text-gray-400 cursor-not-allowed" : "bg-gray-200 text-gray-700 hover:bg-gray-300"}`}>
+                    {t === "document" ? "📄 Document" : t === "video" ? `🎬 Video${videoLocked ? " 🔒" : ""}` : `❓ Q/A${qaLocked ? " 🔒" : ""}`}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
