@@ -96,8 +96,12 @@ export const updateAITime = (id, AITime) =>
   axios.put(`/worklist/ai-time/${id}`, { AITime }, authHeader());
 
 // ──── TRAINING (DOER) ────
-export const getApprovedTrainings = (department) =>
-  axios.get(`/training/templates/approved?department=${encodeURIComponent(department || "all")}`, authHeader());
+// Training ab DESIGNATION se match hoti hai: designation= (naya) + department= (purana param naam,
+// ab usme bhi designation value jaati hai) — dono bhejne se purane/new backend dono par sahi filter lagta hai.
+export const getApprovedTrainings = (designation) => {
+  const d = encodeURIComponent(designation || "all");
+  return axios.get(`/training/templates/approved?designation=${d}&department=${d}`, authHeader());
+};
 
 export const getTrainingQuestionsForTest = (templateId) =>
   axios.get(`/training/qa/${templateId}?forTest=1`, authHeader());

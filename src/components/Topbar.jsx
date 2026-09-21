@@ -495,7 +495,7 @@ export default function Topbar() {
                 >
                   <option value="">Select Doer</option>
                   {employees.map((emp) => (
-                    <option key={emp.employeeID || emp.name} value={emp.name}>{emp.name} ({emp.department})</option>
+                    <option key={emp.employeeID || emp.name} value={emp.name}>{emp.name} ({emp.Designation || emp.Department || emp.department || "-"})</option>
                   ))}
                 </select>
               </div>
