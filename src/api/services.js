@@ -114,3 +114,16 @@ export const startTraining = (templateId) =>
 
 export const updateTrainingProgress = (payload) =>
   axios.put("/training/progress", payload, authHeader());
+
+// ──── WHATSAPP GROUP (DOER) ────
+export const getMyWhatsAppGroups = () =>
+  axios.get("/whatsapp-group/my", authHeader());
+
+export const createWhatsAppGroup = (payload) =>
+  axios.post("/whatsapp-group/create", payload, authHeader());
+
+export const bulkUploadWhatsAppGroups = (groups) =>
+  axios.post("/whatsapp-group/bulk-upload", { groups }, authHeader());
+
+export const deleteWhatsAppGroup = (rowNumber) =>
+  axios.delete(`/whatsapp-group/delete/${rowNumber}`, authHeader());
