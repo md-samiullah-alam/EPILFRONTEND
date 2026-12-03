@@ -74,18 +74,35 @@ export default function WhatsAppGroup() {
       const data = new Uint8Array(ev.target.result);
       const workbook = XLSX.read(data, { type: "array" });
       const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
-      const json = XLSX.utils.sheet_to_json(firstSheet, { header: 1, defval: "" });
-      if (json.length > 0) {
-        const header = json[0];
-        const rows = json
-          .slice(1)
-          .map((r) => ({
+      // First try with header parsing (assuming first row is headers)
+      const jsonWithHeaders = XLSX.utils.sheet_to_json(firstSheet, { header: 1, defval: "" });
+      if (jsonWithHeaders.length > 0) {
+        const headerRow = jsonWithHeaders[0];
+        const dataRows = jsonWithHeaders.slice(1);
+        
+        // Check if first row looks like headers (contains text-like values in expected columns)
+        const hasEmployeeName = headerRow.some(h => String(h).includes("Employee") || String(h).toLowerCase().includes("name"));
+        const hasGroupName = headerRow.some(h => String(h).includes("Group") || String(h).toLowerCase().includes("group"));
+        const hasMobile = headerRow.some(h => String(h).includes("Mobile") || String(h).toLowerCase().includes("mobile"));
+        
+        if (hasEmployeeName && hasGroupName && hasMobile) {
+          // Using header-based parsing
+          const rows = dataRows.map((r) => ({
+            employeeName: String(r[0] || "").trim(),
+            groupName: String(r[1] || "").trim(),
+            mobileNo: String(r[2] || "").trim(),
+          })).filter((r) => r.groupName);
+          setExcelPreview(rows);
+        } else {
+          // Fallback: use index-based parsing with header.indexOf()
+          const header = headerRow;
+          const rows = dataRows.map((r) => ({
             employeeName: String(r[header.indexOf("Employee Name")] ?? r[0] ?? "").trim(),
             groupName: String(r[header.indexOf("Group Name")] ?? r[1] ?? "").trim(),
             mobileNo: String(r[header.indexOf("Mobile NO")] ?? r[2] ?? "").trim(),
-          }))
-          .filter((r) => r.groupName);
-        setExcelPreview(rows);
+          })).filter((r) => r.groupName);
+          setExcelPreview(rows);
+        }
       }
     };
     reader.readAsArrayBuffer(file);
@@ -98,7 +115,7 @@ export default function WhatsAppGroup() {
     }
     setUploading(true);
     try {
-      await bulkUploadWhatsAppGroups({ groups: excelPreview });
+      await bulkUploadWhatsAppGroups(excelPreview);
       toast.success(`${excelPreview.length} WhatsApp group(s) uploaded ✅`);
       setExcelPreview([]);
       loadMyGroups();
@@ -131,15 +148,27 @@ export default function WhatsAppGroup() {
   };
 
   return (
-    <div>
-    <div className="flex gap-2 mb-6">
-      <button onClick={() => setShowAddForm(false)} className="px-5 py-2 rounded-lg font-medium text-sm transition-all">
-        <FaPhone /> My Groups
-      </button>
-      <button onClick={() => setShowAddForm(true)} className="px-5 py-2 rounded-lg font-medium text-sm transition-all">
-        <FaHashtag /> Add WhatsApp Group
-      </button>
-    </div>
+    <div className="p-4 sm:p-6 max-w-4xl mx-auto">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between mb-6 gap-3">
+        <h1 className="text-2xl font-bold text-gray-800">📱 My WhatsApp Groups</h1>
+        <div className="flex gap-2 sm:flex-shrink-0">
+          <button
+            onClick={downloadSample}
+            className="px-4 py-2 bg-gray-200 hover:bg-gray-300 rounded-lg text-sm font-medium text-gray-700 transition"
+          >
+            <FaDownload className="mr-1" /> Sample Excel
+          </button>
+          <label className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-medium cursor-pointer transition">
+            <FaUpload className="mr-1" /> Upload Excel
+            <input
+              type="file"
+              accept=".xlsx,.xls,.csv"
+              className="hidden"
+              onChange={handleFileChange}
+            />
+          </label>
+        </div>
+      </div>
 
       {/* Auto-filled info from login */}
       <div className="bg-blue-50 border border-blue-200 rounded-xl p-4 mb-6">
